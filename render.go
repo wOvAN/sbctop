@@ -222,6 +222,7 @@ func sparkRowsBlock(w, h int, samples [][]int, dark bool, sub []kv) []string {
 				for _, v := range hists[i][a:bb] {
 					mx = max(mx, v)
 				}
+				mx = max(0, min(mx, 100))
 				lvl = mx * (len(spark) - 1) / 100
 			}
 			c.set(x, y, spark[lvl], col)
@@ -240,13 +241,26 @@ func drawHBars(c *canvas, labels, texts []string, vals, maxes []float64, dark bo
 	lw := 12
 	bx := lw + 2
 	bw := c.w - 2 - bx - 13
-	if bw < 5 {
-		bw = 5
+	textW := 0
+	for _, text := range texts {
+		textW = max(textW, vlen(text))
+	}
+	if bw < 7 || bx+bw+1+textW > c.w-1 {
+		for i := range labels {
+			c.text(1, 1+i, labels[i], -1)
+		}
+		return 1 + len(labels)
 	}
 	for i := range labels {
 		pct := 0.0
 		if maxes[i] > 0 {
 			pct = vals[i] / maxes[i] * 100
+		}
+		if math.IsNaN(pct) || pct < 0 {
+			pct = 0
+		}
+		if pct > 100 {
+			pct = 100
 		}
 		n := int(math.Round(pct / 100 * float64(bw)))
 		lbl := labels[i]
@@ -284,13 +298,27 @@ func hbarsBlock(w, h int, title string, labels []string, vals, maxes []float64, 
 // drawCore renders one htop-style core row "N[<fill |><space><pct>] <freq>M"
 // at (x, y) within a column of width colW. freqW>0 reserves the frequency column.
 func drawCore(c *canvas, x, y, num int, numW, colW int, v float64, freq, freqW int, dark bool) {
+	if math.IsNaN(v) || v < 0 {
+		v = 0
+	}
+	if v > 100 {
+		v = 100
+	}
+	pct := fmt.Sprintf("%.1f%%", v)
+	freqText := ""
+	if freqW > 0 && freq >= 0 {
+		freqText = fmt.Sprintf("%*dM", freqW-1, freq)
+	}
+	if x < 1 || colW <= 0 || x+colW > c.w-1 ||
+		colW < numW+2+len(pct)+freqW || len(freqText) > freqW {
+		return
+	}
 	c.text(x, y, fmt.Sprintf("%*d", numW, num), -1)
 	bx := x + numW
 	c.set(bx, y, '[', -1)
-	pct := fmt.Sprintf("%.1f%%", v)
 	fillArea := colW - numW - 2 - len(pct) - freqW
-	if fillArea < 1 {
-		fillArea = 1
+	if fillArea < 0 {
+		fillArea = 0
 	}
 	nf := int(math.Round(float64(fillArea) * v / 100))
 	col := colorFor(v, dark)
@@ -303,8 +331,8 @@ func drawCore(c *canvas, x, y, num int, numW, colW int, v float64, freq, freqW i
 	}
 	c.text(bx+1+fillArea, y, pct, col)
 	c.set(bx+1+fillArea+len(pct), y, ']', -1)
-	if freqW > 0 {
-		c.text(bx+2+fillArea+len(pct), y, fmt.Sprintf("%*dM", freqW-1, freq), 90)
+	if freqText != "" {
+		c.text(bx+2+fillArea+len(pct), y, freqText, 90)
 	}
 }
 
@@ -329,15 +357,23 @@ func cpuBlock(title string, w, h int, vals []float64, dark bool, sub []kv, freqs
 	if n > rowsAvail {
 		cols = 2
 	}
-	perCol := (n + cols - 1) / cols
-	if perCol > rowsAvail {
-		perCol = rowsAvail
-	}
 	numW := max(len(strconv.Itoa(n-1)), 1)
 	gap := 1
 	colW := (w - 2 - gap*(cols-1)) / cols
-	if colW < numW+8+freqW {
-		colW = numW + 8 + freqW
+	minColW := numW + 9
+	if freqW > 0 && colW < minColW+freqW {
+		freqW = 0
+	}
+	if cols > 1 && colW < minColW {
+		cols = 1
+		colW = w - 2
+	}
+	if colW < minColW {
+		return c.lines()
+	}
+	perCol := (n + cols - 1) / cols
+	if perCol > rowsAvail {
+		perCol = rowsAvail
 	}
 	for i := 0; i < perCol; i++ {
 		for col := 0; col < cols; col++ {
@@ -387,6 +423,10 @@ func fmtMemPair(u, t uint64) string {
 func memBlock(w, h int, memU, memT, swpU, swpT uint64, dark bool) []string {
 	c := newCanvas(w, h)
 	c.box("Memory")
+	if memT == 0 {
+		c.text(2, 1, "n/a", -1)
+		return c.lines()
+	}
 	drawHBars(c,
 		[]string{"Memory", "Swap"},
 		[]string{fmtMemPair(memU, memT), fmtMemPair(swpU, swpT)},

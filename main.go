@@ -142,7 +142,7 @@ func main() {
 				if memH > h {
 					memH = h
 				}
-				return stackBlocks(cpuBlock("CPU", w, h-memH, cpus, *darkMode, nil, cpuFreqs()),
+				return stackBlocks(cpuBlock("CPU", w, h-memH, cpus, *darkMode, nil, cpuFreqs(len(cpus))),
 					memBlock(w, memH, memU, memT, swpU, swpT, *darkMode))
 			})
 			botFns = append(botFns, func(w, h int) []string {

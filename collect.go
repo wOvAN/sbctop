@@ -191,6 +191,18 @@ var (
 	gpuPrimed          bool
 )
 
+func maliUtilization(busy, idle, prevBusy, prevIdle uint64, primed bool) float64 {
+	if !primed || busy < prevBusy || idle < prevIdle {
+		return 0
+	}
+	db, di := busy-prevBusy, idle-prevIdle
+	total := float64(db) + float64(di)
+	if total == 0 {
+		return 0
+	}
+	return float64(db) / total * 100
+}
+
 func readGPU() gpuInfo {
 	g := gpuInfo{}
 	dirs, _ := filepath.Glob("/sys/class/devfreq/*gpu*")
@@ -246,12 +258,9 @@ func readGPU() gpuInfo {
 		if len(f) >= 4 {
 			busy, _ := strconv.ParseUint(f[1], 10, 64)
 			idle, _ := strconv.ParseUint(f[3], 10, 64)
-			db, di := busy-prevBusy, idle-prevIdle
+			// The first sample and counter resets have no usable delta.
+			g.util = maliUtilization(busy, idle, prevBusy, prevIdle, gpuPrimed)
 			prevBusy, prevIdle = busy, idle
-			// First frame has no baseline: counters are cumulative since boot.
-			if gpuPrimed && db+di > 0 {
-				g.util = float64(db) / float64(db+di) * 100
-			}
 			gpuPrimed = true
 		}
 	}
@@ -273,6 +282,17 @@ func readGPU() gpuInfo {
 var prevPiGPU struct {
 	ts, rt uint64
 	primed bool
+}
+
+func piGPULoad(ts, rt, prevTS, prevRT uint64, primed bool) float64 {
+	if !primed || ts == 0 || ts <= prevTS || rt < prevRT {
+		return 0
+	}
+	load := float64(rt-prevRT) / float64(ts-prevTS) * 100
+	if load > 100 {
+		return 100
+	}
+	return load
 }
 
 // readPiGPU samples the VideoCore (v3d) gpu_stats runtime counters and returns
@@ -302,12 +322,7 @@ func readPiGPU() float64 {
 		ts = t
 		rt += r
 	}
-	load := 0.0
-	if ts > 0 && prevPiGPU.primed {
-		if dts := ts - prevPiGPU.ts; dts > 0 {
-			load = float64(rt-prevPiGPU.rt) / float64(dts) * 100
-		}
-	}
+	load := piGPULoad(ts, rt, prevPiGPU.ts, prevPiGPU.rt, prevPiGPU.primed)
 	prevPiGPU.ts, prevPiGPU.rt, prevPiGPU.primed = ts, rt, true
 	return load
 }
@@ -395,17 +410,30 @@ type cpuTimes struct{ total, idle uint64 }
 
 var prevCPU []cpuTimes
 
-// cpuFreqs reads each core's current cpufreq in MHz; nil when cpufreq is absent.
-func cpuFreqs() []int {
-	var res []int
-	for i := 0; ; i++ {
-		khz, err := readFloat(fmt.Sprintf("/sys/devices/system/cpu/cpu%d/cpufreq/scaling_cur_freq", i))
+// collectFreqs reads up to n frequencies, using -1 for an unreadable core.
+func collectFreqs(n int, read func(int) (float64, error)) []int {
+	res := make([]int, n)
+	valid := 0
+	for i := 0; i < n; i++ {
+		res[i] = -1
+		khz, err := read(i)
 		if err != nil {
-			break
+			continue
 		}
-		res = append(res, int(khz/1000))
+		res[i] = int(khz / 1000)
+		valid++
+	}
+	if valid == 0 {
+		return nil
 	}
 	return res
+}
+
+// cpuFreqs reads each core's current cpufreq in MHz; nil when cpufreq is absent.
+func cpuFreqs(n int) []int {
+	return collectFreqs(n, func(i int) (float64, error) {
+		return readFloat(fmt.Sprintf("/sys/devices/system/cpu/cpu%d/cpufreq/scaling_cur_freq", i))
+	})
 }
 
 func cpuPercents() []float64 {
@@ -442,21 +470,39 @@ func cpuPercents() []float64 {
 	return res
 }
 
-func memSwap() (memU, memT, swpU, swpT uint64) {
+func parseMemSwap(txt string) (memU, memT, swpU, swpT uint64) {
 	kv := map[string]uint64{}
-	b, _ := os.ReadFile("/proc/meminfo")
-	for _, line := range strings.Split(string(b), "\n") {
+	for _, line := range strings.Split(txt, "\n") {
 		f := strings.Fields(line)
 		if len(f) >= 2 {
 			v, _ := strconv.ParseUint(f[1], 10, 64)
 			kv[strings.TrimSuffix(f[0], ":")] = v
 		}
 	}
-	memT = kv["MemTotal"] / 1024
-	memU = (kv["MemTotal"] - kv["MemAvailable"]) / 1024
-	swpT = kv["SwapTotal"] / 1024
-	swpU = (kv["SwapTotal"] - kv["SwapFree"]) / 1024
+	memTotal := kv["MemTotal"]
+	available, ok := kv["MemAvailable"]
+	if !ok {
+		available, ok = kv["MemFree"]
+	}
+	memT = memTotal / 1024
+	if ok && memTotal >= available {
+		memU = (memTotal - available) / 1024
+	}
+	swapTotal := kv["SwapTotal"]
+	swapFree := kv["SwapFree"]
+	swpT = swapTotal / 1024
+	if swapTotal >= swapFree {
+		swpU = (swapTotal - swapFree) / 1024
+	}
 	return
+}
+
+func memSwap() (memU, memT, swpU, swpT uint64) {
+	b, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return 0, 0, 0, 0
+	}
+	return parseMemSwap(string(b))
 }
 
 type thermal struct {
