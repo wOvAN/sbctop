@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"reflect"
 	"testing"
 )
@@ -73,5 +74,101 @@ Total transition : 3
 	}
 	if !reflect.DeepEqual(ms, []float64{223, 0, 36150}) {
 		t.Fatalf("ms: %v", ms)
+	}
+}
+
+func TestMaliUtilizationReset(t *testing.T) {
+	tests := []struct {
+		name               string
+		busy, idle         uint64
+		prevBusy, prevIdle uint64
+		primed             bool
+		want               float64
+	}{
+		{name: "normal", busy: 150, idle: 250, prevBusy: 100, prevIdle: 200, primed: true, want: 50},
+		{name: "reset", busy: 0, idle: 0, prevBusy: 100, prevIdle: 200, primed: true, want: 0},
+		{name: "first sample", busy: 150, idle: 250, prevBusy: 100, prevIdle: 200, primed: false, want: 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := maliUtilization(tc.busy, tc.idle, tc.prevBusy, tc.prevIdle, tc.primed); got != tc.want {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPiGPULoadResetAndClamp(t *testing.T) {
+	tests := []struct {
+		name           string
+		ts, rt         uint64
+		prevTS, prevRT uint64
+		primed         bool
+		want           float64
+	}{
+		{name: "normal", ts: 200, rt: 150, prevTS: 100, prevRT: 100, primed: true, want: 50},
+		{name: "counter reset", ts: 50, rt: 50, prevTS: 100, prevRT: 100, primed: true, want: 0},
+		{name: "clamp", ts: 200, rt: 300, prevTS: 100, prevRT: 100, primed: true, want: 100},
+		{name: "same timestamp", ts: 100, rt: 100, prevTS: 100, prevRT: 100, primed: true, want: 0},
+		{name: "first sample", ts: 200, rt: 150, prevTS: 100, prevRT: 100, primed: false, want: 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := piGPULoad(tc.ts, tc.rt, tc.prevTS, tc.prevRT, tc.primed); got != tc.want {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCollectFreqsSkipsMissing(t *testing.T) {
+	read := func(i int) (float64, error) {
+		if i == 1 {
+			return 0, errors.New("missing")
+		}
+		return float64(i+1) * 1e6, nil
+	}
+	want := []int{1000, -1, 3000}
+	if got := collectFreqs(3, read); !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	allMissing := collectFreqs(2, func(_ int) (float64, error) {
+		return 0, errors.New("missing")
+	})
+	if allMissing != nil {
+		t.Fatalf("expected nil when no frequencies are readable, got %v", allMissing)
+	}
+}
+
+func TestParseMemSwap(t *testing.T) {
+	tests := []struct {
+		name string
+		txt  string
+		want [4]uint64
+	}{
+		{
+			name: "normal",
+			txt:  "MemTotal: 1048576 kB\nMemFree: 131072 kB\nMemAvailable: 262144 kB\nSwapTotal: 524288 kB\nSwapFree: 131072 kB\n",
+			want: [4]uint64{768, 1024, 384, 512},
+		},
+		{
+			name: "fallback to free",
+			txt:  "MemTotal: 1048576 kB\nMemFree: 262144 kB\n",
+			want: [4]uint64{768, 1024, 0, 0},
+		},
+		{
+			name: "clamp underflow",
+			txt:  "MemTotal: 1024 kB\nMemAvailable: 2048 kB\nSwapTotal: 1024 kB\nSwapFree: 2048 kB\n",
+			want: [4]uint64{0, 1, 0, 1},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			memU, memT, swpU, swpT := parseMemSwap(tc.txt)
+			got := [4]uint64{memU, memT, swpU, swpT}
+			if got != tc.want {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
